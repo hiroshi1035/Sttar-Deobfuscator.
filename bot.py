@@ -9,8 +9,10 @@ import signal
 import tempfile
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from aiohttp import web
 
@@ -20,16 +22,41 @@ ENGINE_BIN = Path(os.environ.get("DEOB_BIN", ENGINE_ROOT / "src/native/target/re
 LUAU_BIN = Path(os.environ.get("LUAU_BIN", ENGINE_ROOT / "src/bin/linux-x86_64/luau"))
 LUAU_AST_BIN = Path(os.environ.get("LUAU_AST_BIN", ENGINE_ROOT / "src/bin/linux-x86_64/luau-ast"))
 PORT = int(os.environ.get("PORT", "10000"))
-MAX_INPUT = int(float(os.environ.get("MAX_UPLOAD_MB", "10")) * 1024 * 1024)
-MAX_OUTPUT = int(float(os.environ.get("MAX_OUTPUT_MB", "10")) * 1024 * 1024)
-JOB_TIMEOUT = max(30, int(os.environ.get("JOB_TIMEOUT_SECONDS", "600")))
-MAX_WAITING = max(1, int(os.environ.get("MAX_WAITING_JOBS", "5")))
-RESULT_TTL = 10 * 60
+MAX_INPUT_MB = max(1, int(float(os.environ.get("MAX_UPLOAD_MB", "25"))))
+MAX_INPUT = MAX_INPUT_MB * 1024 * 1024
+MAX_OUTPUT = max(1, int(float(os.environ.get("MAX_OUTPUT_MB", "30")) * 1024 * 1024))
+JOB_TIMEOUT = max(60, int(os.environ.get("JOB_TIMEOUT_SECONDS", "900")))
+MAX_ACTIVE_JOBS = max(1, int(os.environ.get("MAX_ACTIVE_JOBS", "5")))
+RESULT_TTL = max(300, int(os.environ.get("RESULT_TTL_SECONDS", "900")))
+POLL_LOG_LIMIT = 400
 
 WORKERS = asyncio.Semaphore(1)
-STATE_LOCK = asyncio.Lock()
-LIVE_JOBS = 0
-RESULTS: dict[str, tuple[bytes, float, dict[str, Any]]] = {}
+JOBS: dict[str, "Job"] = {}
+TASKS: set[asyncio.Task[Any]] = set()
+WATERMARK = b"-- Deobfuscated by: @sttar.dev | Discord"
+
+@dataclass
+class Job:
+    job_id: str
+    filename: str
+    folder: Path
+    input_path: Path
+    output_path: Path
+    status: str = "queued"
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    seq: int = 0
+    events: list[dict[str, Any]] = field(default_factory=list)
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    process: asyncio.subprocess.Process | None = None
+
+def add_event(job: Job, event_type: str, **data: Any) -> None:
+    job.seq += 1
+    job.events.append({"seq": job.seq, "type": event_type, **data})
+    if len(job.events) > POLL_LOG_LIMIT:
+        del job.events[: len(job.events) - POLL_LOG_LIMIT]
+    job.updated_at = time.time()
 
 INDEX_HTML = r'''<!doctype html>
 <html lang="en">
@@ -84,7 +111,41 @@ function appendLog(line){const node=document.createElement('span');node.classNam
 function step(n){stageIds.forEach((id,i)=>$(id).className='step '+(i<n?'done':i===n?'active':''))}
 function finishTimer(){busy=false;clearInterval(clock);updateButton()}
 function event(e){if(e.type==='queued')$('status').textContent='Waiting for an available worker…';if(e.type==='detect'){ $('version').textContent=e.version||'Luraph format detected'; appendLog('Version detection: '+(e.version||'automatic signature detection'));}if(e.type==='stage'){const p=Number(e.phase)||0;step(Math.max(0,Math.min(2,p)));$('status').textContent=(e.label||['Capturing protected program','Lifting virtual machine','Writing recovered source'][p]||'Working…')+(e.round!=null?' · round '+e.round:'')}if(e.type==='log')appendLog(e.line||'');if(e.type==='beat'){$('elapsed').textContent=Math.floor((Date.now()-start)/1000)+'s'}if(e.type==='error'){$('status').textContent='Deobfuscation stopped';appendLog('ERROR: '+(e.message||'Unknown error'));finishTimer()}if(e.type==='done'){step(3);finishTimer();$('status').textContent='Finished';$('resulttitle').textContent=e.partial?'Partial recovery':'Deobfuscation complete';$('resultmeta').textContent=`${fmt(e.bytes||0)} output · ${Number(e.seconds||0).toFixed(1)}s`+(e.functions!=null?` · ${e.functions} functions`:'');$('notice').textContent=e.message||'Output is ready.';$('notice').className='notice '+(e.partial?'':'good');$('preview').textContent=e.preview||'No text preview available.';$('download').href='/download/'+encodeURIComponent(e.job_id);$('result').classList.remove('hidden');$('result').scrollIntoView({behavior:'smooth',block:'start'})}}
-$('go').onclick=async()=>{if(!selected||busy)return;busy=true;updateButton();$('live').classList.remove('hidden');$('result').classList.add('hidden');$('console').textContent='';$('version').textContent='Detecting Luraph version…';$('status').textContent='Uploading source…';step(0);start=Date.now();$('elapsed').textContent='0s';clock=setInterval(()=>$('elapsed').textContent=Math.floor((Date.now()-start)/1000)+'s',500);try{const res=await fetch('/api/deobfuscate',{method:'POST',headers:{'X-Filename':encodeURIComponent(selected.name)},body:selected});if(!res.ok){const msg=await res.text();event({type:'error',message:msg||`Request failed (${res.status})`});return}const reader=res.body.pipeThrough(new TextDecoderStream()).getReader();let carry='';for(;;){const{value,done}=await reader.read();if(done)break;const rows=(carry+value).split('\n');carry=rows.pop();for(const row of rows){if(!row.trim())continue;try{event(JSON.parse(row))}catch{appendLog(row)}}}if(carry.trim()){try{event(JSON.parse(carry))}catch{appendLog(carry)}}if(busy)event({type:'error',message:'The server closed the stream before returning a result.'})}catch(err){event({type:'error',message:'Could not reach the processing server. Try again.'})}};
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+$('go').onclick=async()=>{
+  if(!source||running)return;
+  running=true;ready();result=null;
+  $('live').hidden=false;$('result').hidden=true;$('log').textContent='';
+  setStep(-1);status('Uploading file to temporary storage…');
+  const start=Date.now();clearInterval(timer);$('time').textContent='0s';
+  timer=setInterval(()=>$('time').textContent=Math.round((Date.now()-start)/1000)+'s',500);
+  try{
+    const r=await fetch('/api/deobfuscate',{
+      method:'POST',
+      headers:{'X-Filename':encodeURIComponent(selectedFileName())},
+      body:source
+    });
+    if(!r.ok){handle({type:'error',message:await r.text()||'Upload failed.'});return}
+    const accepted=await r.json(), id=accepted.job_id;
+    if(!id){handle({type:'error',message:'The server did not return a job ID.'});return}
+    let cursor=0;
+    while(running){
+      await sleep(850);
+      const p=await fetch('/api/jobs/'+encodeURIComponent(id)+'?after='+cursor,{cache:'no-store'});
+      if(!p.ok){
+        handle({type:'error',message:p.status===404?'The job was cleared because the service restarted. Please upload the file again.':'Could not check the job status ('+p.status+').'});
+        return;
+      }
+      const state=await p.json();
+      for(const ev of state.events||[]){cursor=Math.max(cursor,ev.seq||cursor);handle(ev)}
+      if(state.status==='done'&&!(state.events||[]).some(e=>e.type==='done')&&state.result)handle({type:'done',...state.result});
+      if(state.status==='error'&&!(state.events||[]).some(e=>e.type==='error'))handle({type:'error',message:state.error||'The engine stopped unexpectedly.'});
+      if(state.status==='done'||state.status==='error')break;
+    }
+  }catch(err){
+    handle({type:'error',message:'Could not reach the server. The job may have been interrupted; submit the file again.'});
+  }
+};
 </script>
 </body>
 </html>'''
@@ -123,18 +184,193 @@ def stage_for(line: str) -> tuple[int, str] | None:
     return None
 
 
-async def cleanup_results() -> None:
-    cutoff = time.time() - RESULT_TTL
-    expired = [key for key, (_, created, _) in RESULTS.items() if created < cutoff]
+async def cleanup_jobs() -> None:
+    now = time.time()
+    expired = [
+        key for key, job in JOBS.items()
+        if job.status in {"done", "error"} and now - job.updated_at > RESULT_TTL
+    ]
     for key in expired:
-        RESULTS.pop(key, None)
-    while len(RESULTS) > 3:
-        oldest = min(RESULTS, key=lambda key: RESULTS[key][1])
-        RESULTS.pop(oldest, None)
+        job = JOBS.pop(key, None)
+        if job:
+            shutil.rmtree(job.folder, ignore_errors=True)
+
+
+def normalize_watermark(path: Path) -> None:
+    temp_path = path.with_suffix(path.suffix + ".normalized")
+    with path.open("rb") as source, temp_path.open("wb") as target:
+        first = source.readline(4096)
+        if first.lstrip().startswith(b"-- Deobfuscated by"):
+            target.write(WATERMARK + b"\n")
+        else:
+            target.write(first)
+        shutil.copyfileobj(source, target, length=1024 * 1024)
+    os.replace(temp_path, path)
+
+
+async def kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=3)
+    except asyncio.TimeoutError:
+        proc.kill()
+
+
+async def run_job(job: Job) -> None:
+    engine_stats: dict[str, Any] = {}
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        add_event(job, "queued", message="Waiting for the available engine worker…")
+        async with WORKERS:
+            job.status = "running"
+            add_event(job, "stage", phase=0, label="Starting isolated analysis")
+            add_event(job, "log", line="Starting the Luraph analysis engine…")
+            env = os.environ.copy()
+            env.update({
+                "DEOB_ROOT": str(ENGINE_ROOT),
+                "LUAU_BIN": str(LUAU_BIN),
+                "LUAU_AST_BIN": str(LUAU_AST_BIN),
+                "TMPDIR": str(job.folder),
+                "HOME": str(job.folder),
+                "NO_COLOR": "1",
+                "DEOB_LUAU_MEM_KB": os.environ.get("DEOB_LUAU_MEM_KB", "327680"),
+            })
+            command = [
+                str(ENGINE_BIN), str(job.input_path), "-o", str(job.output_path), "--json", "--verbose",
+                "--timeout", str(min(JOB_TIMEOUT, 180)), "--max-runs", "12",
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *command, cwd=str(ENGINE_ROOT), env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+            job.process = proc
+            started = time.monotonic()
+            last_beat = started
+            current_stage = 0
+            while True:
+                if time.monotonic() - started > JOB_TIMEOUT:
+                    await kill_process_group(proc)
+                    raise TimeoutError(f"Processing exceeded the {JOB_TIMEOUT}-second time limit.")
+                try:
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    if proc.returncode is not None:
+                        break
+                    if time.monotonic() - last_beat >= 5:
+                        add_event(job, "beat")
+                        last_beat = time.monotonic()
+                    continue
+                if not line:
+                    break
+                text = strip_ansi(line.decode("utf-8", errors="replace")).rstrip()
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except json.JSONDecodeError:
+                    obj = None
+                if isinstance(obj, dict) and obj.get("event") == "start":
+                    detected = str(obj.get("version") or obj.get("format") or "").strip()
+                    if detected and detected.lower() not in {"unknown", "generic"}:
+                        add_event(job, "log", line=f"Engine detected {detected} ({obj.get('format', 'Luraph')}).")
+                    continue
+                if isinstance(obj, dict) and obj.get("event") == "stage":
+                    stage_name = str(obj.get("stage") or "").lower()
+                    phase = {"capture": 0, "lift": 1, "write": 2}.get(stage_name, current_stage)
+                    current_stage = max(current_stage, phase)
+                    labels = {
+                        0: "Capturing and decrypting the Luraph payload",
+                        1: "Lifting virtual machine functions",
+                        2: "Preparing the recovered source",
+                    }
+                    add_event(job, "stage", phase=current_stage, label=labels[current_stage], round=obj.get("round"))
+                    continue
+                if isinstance(obj, dict) and obj.get("event") == "done":
+                    engine_stats.update({
+                        "trace": bool(obj.get("trace")),
+                        "functions": obj.get("functions"),
+                        "unlifted": obj.get("unlifted"),
+                    })
+                    add_event(job, "log", line="Engine finished its recovery pass.")
+                    continue
+                line_text = str(obj.get("message") or obj.get("step") or obj.get("line") or obj.get("status") or text) if isinstance(obj, dict) else text
+                classified = stage_for(line_text)
+                if classified and classified[0] > current_stage:
+                    current_stage = classified[0]
+                    add_event(job, "stage", phase=current_stage, label=classified[1])
+                add_event(job, "log", line=line_text[:1200])
+
+            return_code = await asyncio.wait_for(proc.wait(), timeout=5)
+            job.process = None
+            if return_code != 0 or not job.output_path.is_file():
+                raise RuntimeError("The engine could not produce a recovered source file. The process may have reached its memory limit or encountered an unsupported sample.")
+            output_size = job.output_path.stat().st_size
+            if output_size <= 0 or output_size > MAX_OUTPUT:
+                raise RuntimeError(f"The generated output is empty or exceeds the {MAX_OUTPUT // (1024 * 1024)} MB output limit.")
+            normalize_watermark(job.output_path)
+            output_size = job.output_path.stat().st_size
+            with job.output_path.open("rb") as result_file:
+                preview = result_file.read(12000).decode("utf-8", errors="replace")
+            marker_count = 0
+            tail = b""
+            marker_pattern = re.compile(rb"error\s*\(\s*['""]devirt:", flags=re.IGNORECASE)
+            with job.output_path.open("rb") as result_file:
+                while True:
+                    chunk = result_file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    block = tail + chunk
+                    marker_count += len(marker_pattern.findall(block))
+                    tail = block[-128:]
+            unlifted = max(marker_count, int(engine_stats.get("unlifted") or 0))
+            trace = bool(engine_stats.get("trace"))
+            partial = unlifted > 0 or trace
+            elapsed = time.monotonic() - started
+            job.result = {
+                "job_id": job.job_id, "file": "Sttar-Deobfuscated.txt",
+                "bytes": output_size, "seconds": elapsed, "partial": partial,
+                "unlifted": unlifted, "functions": engine_stats.get("functions"),
+                "trace": trace,
+                "message": (
+                    "The engine produced a behaviour trace instead of a full VM lift. Review it as diagnostic output."
+                    if trace else
+                    f"Partial recovery: {unlifted} unresolved VM block(s) remain. Review the output before using it."
+                    if partial else "The output file is ready. Review unfamiliar code before running it."
+                ),
+                "preview": preview,
+            }
+            job.status = "done"
+            add_event(job, "done", **job.result)
+            print(f"[job] {job.filename} | {output_size} output bytes | {elapsed:.1f}s | partial={unlifted}", flush=True)
+    except asyncio.CancelledError:
+        if proc:
+            await kill_process_group(proc)
+        job.status = "error"
+        job.error = "The service restarted or the job was cancelled before finishing."
+        add_event(job, "error", message=job.error)
+        raise
+    except Exception as exc:
+        if proc:
+            await kill_process_group(proc)
+        job.process = None
+        job.status = "error"
+        job.error = (str(exc).strip() or "Unknown engine error.")[:700]
+        add_event(job, "error", message=job.error)
+        print(f"[job] {job.filename} failed: {type(exc).__name__}: {job.error}", flush=True)
 
 
 async def index(_: web.Request) -> web.Response:
-    return web.Response(text=INDEX_HTML, content_type="text/html", charset="utf-8")
+    return web.Response(
+        text=INDEX_HTML.replace("__MAX_UPLOAD_MB__", str(MAX_INPUT_MB)),
+        content_type="text/html", charset="utf-8"
+    )
 
 
 async def health(_: web.Request) -> web.Response:
@@ -142,17 +378,80 @@ async def health(_: web.Request) -> web.Response:
     return web.json_response({"status": "ok" if engine_ok else "degraded", "engine": engine_ok}, status=200 if engine_ok else 503)
 
 
-async def download(request: web.Request) -> web.Response:
-    await cleanup_results()
-    key = request.match_info["job_id"]
-    stored = RESULTS.get(key)
-    if not stored:
-        raise web.HTTPNotFound(text="This download has expired. Run the deobfuscator again.")
-    content, _, meta = stored
-    return web.Response(
-        body=content,
-        content_type="text/plain",
+async def create_job(request: web.Request) -> web.Response:
+    await cleanup_jobs()
+    filename = safe_filename(unquote(request.headers.get("X-Filename", "script.lua")))
+    if Path(filename).suffix.lower() not in {".lua", ".luau", ".txt"}:
+        raise web.HTTPUnsupportedMediaType(text="Only .lua, .luau and .txt files are accepted.")
+    if not ENGINE_BIN.is_file():
+        raise web.HTTPServiceUnavailable(text="The deobfuscation engine is not installed on this server.")
+
+    job_id = uuid.uuid4().hex
+    folder = Path(tempfile.mkdtemp(prefix=f"sttar-{job_id[:8]}-"))
+    input_path = folder / "input.lua"
+    output_path = folder / "Sttar-Deobfuscated.lua"
+    total = 0
+    head = bytearray()
+    try:
+        with input_path.open("wb") as target:
+            async for chunk in request.content.iter_chunked(1024 * 1024):
+                total += len(chunk)
+                if total > MAX_INPUT:
+                    raise web.HTTPRequestEntityTooLarge(max_size=MAX_INPUT, actual_size=total)
+                if b"\x00" in chunk:
+                    raise web.HTTPUnsupportedMediaType(text="Binary files are not supported. Upload a text Lua/Luau file.")
+                if len(head) < 65536:
+                    head.extend(chunk[:65536 - len(head)])
+                target.write(chunk)
+        if total == 0:
+            raise web.HTTPBadRequest(text="The uploaded file is empty.")
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+    active = sum(job.status in {"queued", "running"} for job in JOBS.values())
+    if active >= MAX_ACTIVE_JOBS:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise web.HTTPTooManyRequests(text="The job queue is full. Wait for a current job to finish.")
+
+    job = Job(job_id, filename, folder, input_path, output_path)
+    JOBS[job_id] = job
+    add_event(job, "queued", filename=filename, size=total, message="Upload complete. Waiting for the engine worker…")
+    add_event(job, "detect", version=detect_version(bytes(head)))
+    task = asyncio.create_task(run_job(job), name=f"deobfuscate-{job_id}")
+    TASKS.add(task)
+    task.add_done_callback(TASKS.discard)
+    return web.json_response({"job_id": job_id, "status": job.status, "size": total}, status=202)
+
+
+async def job_status(request: web.Request) -> web.Response:
+    await cleanup_jobs()
+    job = JOBS.get(request.match_info["job_id"])
+    if not job:
+        raise web.HTTPNotFound(text="This job is no longer available. The server may have restarted; please submit the file again.")
+    try:
+        after = max(0, int(request.query.get("after", "0")))
+    except ValueError:
+        after = 0
+    return web.json_response({
+        "job_id": job.job_id,
+        "status": job.status,
+        "events": [event for event in job.events if event["seq"] > after],
+        "next_seq": job.seq,
+        "error": job.error,
+        "result": job.result,
+    }, headers={"Cache-Control": "no-store"})
+
+
+async def download(request: web.Request) -> web.StreamResponse:
+    await cleanup_jobs()
+    job = JOBS.get(request.match_info["job_id"])
+    if not job or job.status != "done" or not job.output_path.is_file():
+        raise web.HTTPNotFound(text="This download is not ready or has expired. Run the deobfuscator again.")
+    return web.FileResponse(
+        job.output_path,
         headers={
+            "Content-Type": "text/plain; charset=utf-8",
             "Content-Disposition": 'attachment; filename="Sttar-Deobfuscated.txt"',
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
@@ -160,225 +459,12 @@ async def download(request: web.Request) -> web.Response:
     )
 
 
-async def deobfuscate(request: web.Request) -> web.StreamResponse:
-    global LIVE_JOBS
-    filename = safe_filename(request.headers.get("X-Filename", "script.lua"))
-    extension = Path(filename).suffix.lower()
-    if extension not in {".lua", ".luau", ".txt"}:
-        raise web.HTTPUnsupportedMediaType(text="Only .lua, .luau and .txt files are accepted.")
-    source = await request.read()
-    if not source:
-        raise web.HTTPBadRequest(text="The uploaded file is empty.")
-    if len(source) > MAX_INPUT:
-        raise web.HTTPRequestEntityTooLarge(max_size=MAX_INPUT, actual_size=len(source))
-    if b"\x00" in source:
-        raise web.HTTPUnsupportedMediaType(text="Binary files are not supported. Upload a text Lua/Luau file.")
-    if not ENGINE_BIN.is_file():
-        raise web.HTTPServiceUnavailable(text="The deobfuscation engine is not installed on this server.")
-
-    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    visitor = forwarded or request.remote or "unknown"
-    async with STATE_LOCK:
-        if LIVE_JOBS >= MAX_WAITING:
-            raise web.HTTPTooManyRequests(text="The job queue is full. Try again in a moment.")
-        LIVE_JOBS += 1
-
-    response = web.StreamResponse(
-        status=200,
-        headers={
-            "Content-Type": "application/x-ndjson; charset=utf-8",
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",
-        },
-    )
-    try:
-        await response.prepare(request)
-    except ConnectionResetError:
-        async with STATE_LOCK:
-            LIVE_JOBS = max(0, LIVE_JOBS - 1)
-        return response
-
-    async def emit(payload: dict[str, Any]) -> None:
-        await response.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-
-    started = time.monotonic()
-    proc: asyncio.subprocess.Process | None = None
-    engine_stats: dict[str, Any] = {}
-    try:
-        await emit({"type": "queued", "filename": filename})
-        await emit({"type": "detect", "version": detect_version(source)})
-        async with WORKERS:
-            await emit({"type": "stage", "phase": 0, "label": "Starting isolated analysis"})
-            with tempfile.TemporaryDirectory(prefix="sttar-deob-") as folder:
-                work = Path(folder)
-                source_path = work / "input.lua"
-                output_path = work / "Sttar-Deobfuscated.lua"
-                source_path.write_bytes(source)
-
-                env = os.environ.copy()
-                env.update({
-                    "DEOB_ROOT": str(ENGINE_ROOT),
-                    "LUAU_BIN": str(LUAU_BIN),
-                    "LUAU_AST_BIN": str(LUAU_AST_BIN),
-                    "TMPDIR": str(work),
-                    "HOME": str(work),
-                    "NO_COLOR": "1",
-                })
-                command = [
-                    str(ENGINE_BIN), str(source_path), "-o", str(output_path), "--json", "--verbose",
-                    "--timeout", str(min(JOB_TIMEOUT, 180)),
-                    "--max-runs", "12",
-                ]
-                await emit({"type": "log", "line": "Starting the Luraph analysis engine…"})
-                proc = await asyncio.create_subprocess_exec(
-                    *command,
-                    cwd=str(ENGINE_ROOT),
-                    env=env,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                current_stage = 0
-                last_beat = time.monotonic()
-                deadline = time.monotonic() + JOB_TIMEOUT
-                while True:
-                    if time.monotonic() >= deadline:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        await emit({"type": "error", "message": f"Processing exceeded the {JOB_TIMEOUT}-second time limit."})
-                        await response.write_eof()
-                        return response
-                    try:
-                        line = await asyncio.wait_for(proc.stdout.readline(), timeout=min(2.0, max(0.1, deadline - time.monotonic())))
-                    except asyncio.TimeoutError:
-                        if time.monotonic() - last_beat >= 2:
-                            await emit({"type": "beat"})
-                            last_beat = time.monotonic()
-                        if proc.returncode is not None:
-                            break
-                        continue
-                    if not line:
-                        break
-                    text = strip_ansi(line.decode("utf-8", errors="replace")).rstrip()
-                    if not text:
-                        continue
-                    try:
-                        obj = json.loads(text)
-                    except json.JSONDecodeError:
-                        obj = None
-                    if isinstance(obj, dict) and obj.get("event") == "start":
-                        detected = str(obj.get("version") or obj.get("format") or "").strip()
-                        if detected and detected.lower() not in {"unknown", "generic"}:
-                            await emit({"type": "log", "line": f"Engine detected {detected} ({obj.get('format', 'Luraph')})."})
-                        last_beat = time.monotonic()
-                        continue
-                    if isinstance(obj, dict) and obj.get("event") == "stage":
-                        stage_name = str(obj.get("stage") or "").lower()
-                        phase = {"capture": 0, "lift": 1, "write": 2}.get(stage_name, current_stage)
-                        current_stage = max(current_stage, phase)
-                        labels = {0: "Capturing and decrypting the Luraph payload", 1: "Lifting virtual machine functions", 2: "Preparing the recovered source"}
-                        await emit({"type": "stage", "phase": current_stage, "label": labels.get(current_stage, "Processing"), "round": obj.get("round")})
-                        last_beat = time.monotonic()
-                        continue
-                    if isinstance(obj, dict) and obj.get("event") == "done":
-                        engine_stats.update({
-                            "trace": bool(obj.get("trace")),
-                            "functions": obj.get("functions"),
-                            "unlifted": obj.get("unlifted"),
-                        })
-                        await emit({"type": "log", "line": "Engine finished its recovery pass."})
-                        last_beat = time.monotonic()
-                        continue
-                    if isinstance(obj, dict):
-                        line_text = str(obj.get("message") or obj.get("step") or obj.get("line") or obj.get("status") or text)
-                    else:
-                        line_text = text
-                    classified = stage_for(line_text)
-                    if classified and classified[0] > current_stage:
-                        current_stage = classified[0]
-                        await emit({"type": "stage", "phase": current_stage, "label": classified[1]})
-                    await emit({"type": "log", "line": line_text[:1200]})
-                    last_beat = time.monotonic()
-
-                try:
-                    return_code = await asyncio.wait_for(proc.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    return_code = -1
-                if return_code != 0 or not output_path.is_file():
-                    reason = "The engine could not produce a recovered source file. Try a supported Luraph version or a different sample."
-                    await emit({"type": "error", "message": reason})
-                    await response.write_eof()
-                    return response
-                output = output_path.read_bytes()
-                if not output or len(output) > MAX_OUTPUT:
-                    await emit({"type": "error", "message": "The output was empty or exceeded the server's output limit."})
-                    await response.write_eof()
-                    return response
-                marker_count = len(re.findall(rb"error\s*\(\s*['\"]devirt:", output, flags=re.IGNORECASE))
-                unlifted = engine_stats.get("unlifted")
-                partial_count = max(marker_count, int(unlifted or 0))
-                trace = bool(engine_stats.get("trace"))
-                partial = partial_count > 0 or trace
-                job_id = uuid.uuid4().hex
-                await cleanup_results()
-                RESULTS[job_id] = (output, time.time(), {"filename": filename, "partial": partial})
-                preview = output[:12000].decode("utf-8", errors="replace")
-                elapsed = time.monotonic() - started
-                await emit({"type": "stage", "phase": 2, "label": "Preparing the text download"})
-                await emit({
-                    "type": "done",
-                    "job_id": job_id,
-                    "file": "Sttar-Deobfuscated.txt",
-                    "bytes": len(output),
-                    "seconds": elapsed,
-                    "partial": partial,
-                    "unlifted": partial_count,
-                    "functions": engine_stats.get("functions"),
-                    "trace": trace,
-                    "message": (
-                        "The engine could not lift the VM and produced a behaviour trace instead. Review it as diagnostic output."
-                        if trace else
-                        f"Partial recovery: {partial_count} unresolved VM block(s) remain. Review the output before using it."
-                        if partial else "The output file is ready. Review unfamiliar code before running it."
-                    ),
-                    "preview": preview,
-                })
-                print(f"[job] {filename} | {len(source)} bytes -> {len(output)} bytes | {elapsed:.1f}s | partial={partial_count}", flush=True)
-    except asyncio.CancelledError:
-        if proc and proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        raise
-    except Exception as exc:
-        print(f"[job] failed: {type(exc).__name__}: {exc}", flush=True)
-        try:
-            await emit({"type": "error", "message": "The server encountered an internal processing error. Please try again."})
-        except (ConnectionResetError, RuntimeError):
-            pass
-    finally:
-        if proc and proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        async with STATE_LOCK:
-            LIVE_JOBS = max(0, LIVE_JOBS - 1)
-    try:
-        await response.write_eof()
-    except (ConnectionResetError, RuntimeError):
-        pass
-    return response
-
-
 def create_app() -> web.Application:
     app = web.Application(client_max_size=MAX_INPUT)
     app.router.add_get("/", index)
     app.router.add_get("/health", health)
-    app.router.add_post("/api/deobfuscate", deobfuscate)
+    app.router.add_post("/api/deobfuscate", create_job)
+    app.router.add_get("/api/jobs/{job_id}", job_status)
     app.router.add_get("/download/{job_id}", download)
     return app
 

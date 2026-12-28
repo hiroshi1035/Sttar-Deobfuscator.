@@ -1,34 +1,32 @@
 # Sttar Deobfuscator
 
-A mobile-friendly web interface for analyzing Lua/Luau files protected by Luraph. Upload a `.lua`, `.luau`, or `.txt` file, watch the processing log stream, and download the recovered output as a `.txt` file.
+A mobile-friendly web interface for analyzing Lua/Luau files protected by Luraph. Upload a `.lua`, `.luau`, or `.txt` file, follow the job status and processing logs, then download the output as a `.txt` file.
 
-## Deployment
+## Render deployment
 
-This repository is configured for Render's Docker runtime. Each image build pins and builds the Linux Rust engine from `2zvh/luraph` at commit `7396bf4ad078b23a1b493f17f3a975af31165dab`, then runs the upload UI in `bot.py`.
+This repository uses Render's Docker runtime and builds the pinned Linux engine from `2zvh/luraph`.
 
-Render settings:
-
-- Runtime: Docker
-- Dockerfile: `./Dockerfile`
+- Upload size: 25 MB by default (configurable with `MAX_UPLOAD_MB`)
+- Output size: 30 MB by default (configurable with `MAX_OUTPUT_MB`)
+- Processing: background job + status polling; browser connections do not need to stay open for the entire deobfuscation run
+- Temporary input/output: disk-backed job folders; completed jobs expire after 15 minutes
+- Memory guard: the Luau child process is capped at 320 MiB by default using `DEOB_LUAU_MEM_KB`
 - Health check: `/health`
-- Port: `10000` (Render's `PORT` environment variable is also respected)
 
-## Features
+## Supported engine formats
 
-- Drag-and-drop and mobile file picker
-- Automatic Luraph format detection
-- Live processing logs and stage updates
-- Temporary `.txt` download link
-- Input/output size limits, a single processing worker, and a bounded queue
-- Results expire after 10 minutes
-- Engine self-tests run during the Docker image build
+The Linux engine documents support for Luraph v14, v15 and v15.1. The separately supplied v15.2 package is Windows x64-only and is not verified on this Linux deployment. Detection does not guarantee full recovery; partial output is marked when unresolved VM blocks remain.
 
-## Version coverage
+## Output watermark
 
-The bundled Linux engine documents support for Luraph v14, v15, and v15.1. The separately supplied v15.2 package is Windows x64-only and is not treated as verified on Render's Linux runtime. Detection alone does not mean a version can be fully recovered. Some scripts can produce partial output with explicit `error("devirt: ...")` markers; the UI reports those as partial recovery.
+Every generated file is normalized to begin with:
 
-## Attribution
+```lua
+-- Deobfuscated by: @sttar.dev | Discord
+```
 
-The Rust deobfuscation engine and patched Luau runtime are built from the MIT-licensed `2zvh/luraph` repository. This project adds the Sttar upload interface and Render deployment wrapper. The engine is not affiliated with Roblox or Luraph.
+## Attribution and usage
 
-Only analyze scripts that you own or are authorized to inspect. Deobfuscated output is untrusted source code; review it before using it.
+The underlying Rust deobfuscation engine and patched Luau runtime are built from the MIT-licensed `2zvh/luraph` repository. This repository contains the Sttar web interface and Render deployment wrapper; it is not affiliated with Roblox or Luraph.
+
+Only analyze scripts you own or are authorized to inspect. Deobfuscated output is untrusted source code; review it before running it.
