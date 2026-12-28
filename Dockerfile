@@ -1,31 +1,33 @@
-FROM node:22-bookworm-slim AS node
-FROM python:3.12-slim-bookworm
-COPY --from=node /usr/local/bin/node /usr/local/bin/node
-COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates lua5.1 && rm -rf /var/lib/apt/lists/*
+FROM rust:1-trixie
+
+ARG ENGINE_REPO=https://github.com/2zvh/luraph.git
+ARG ENGINE_COMMIT=7396bf4ad078b23a1b493f17f3a975af31165dab
+
+ENV DEOB_ROOT=/opt/luraph \
+    DEOB_BIN=/opt/luraph/src/native/target/release/luraph-deob \
+    LUAU_BIN=/opt/luraph/src/bin/linux-x86_64/luau \
+    LUAU_AST_BIN=/opt/luraph/src/bin/linux-x86_64/luau-ast \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=10000
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git passwd python3 python3-aiohttp \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/luraph
+RUN git clone --filter=blob:none "$ENGINE_REPO" /opt/luraph \
+    && git -C /opt/luraph checkout --detach "$ENGINE_COMMIT" \
+    && chmod +x /opt/luraph/src/bin/linux-x86_64/luau /opt/luraph/src/bin/linux-x86_64/luau-ast \
+    && cargo test --release --manifest-path /opt/luraph/src/native/Cargo.toml \
+    && cargo build --release --manifest-path /opt/luraph/src/native/Cargo.toml
+
 WORKDIR /app
-RUN node /usr/local/lib/node_modules/npm/bin/npm-cli.js install --no-audit --no-fund luaparse@0.3.1 acorn@8.19.2 js-beautify@2.0.3
+COPY bot.py /app/bot.py
+RUN useradd --create-home --uid 10001 app \
+    && chmod -R a+rX /opt/luraph \
+    && chown -R app:app /app
+USER app
 
-# Engines galing GitHub, naka-pin sa commit na na-check
-ARG REPO=https://github.com/ferdiayri640-oss/Some-shit.git
-ARG REPO_SHA=4b0d30510608f747e3a6f88d9a799811aa3db189
-ARG PD_SHA=dbcc0a2a27b5a6bdd0385d8966b74f55eaf4f313
-
-RUN git clone --filter=blob:none --no-checkout "$REPO" /tmp/src \
- && cd /tmp/src \
- && git sparse-checkout set Deobfuscators/WeAreDevs-Deobfuscator Deobfuscators/25ms Deobfuscators/jay "Deobfuscators/Obfuscator io" Deobfuscators/Hercules Deobfuscators/Luast Deobfuscators/MoonSec/V2 Deobfuscators/LuauVMP Deobfuscators/ExFuscator \
- && git checkout -q "$REPO_SHA" \
- && mv Deobfuscators /app/engines \
- && rm -f /app/engines/25ms/httplog2.lua \
- && git clone -q https://github.com/prostone4/Prometheus-Deobfuscator.git /tmp/pd \
- && git -C /tmp/pd checkout -q "$PD_SHA" \
- && cp /tmp/pd/src/lua/tokens.js /app/engines/WeAreDevs-Deobfuscator/src/lua/ \
- && cp /tmp/pd/src/steps/06-proxy.js /app/engines/WeAreDevs-Deobfuscator/src/steps/ \
- && mv "/app/engines/Obfuscator io/src/utills" "/app/engines/Obfuscator io/src/utils" \
- && rm -rf /tmp/src /tmp/pd && chmod -R a+rX /app
-
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py .
-RUN chmod a+r bot.py
-CMD ["python", "-u", "bot.py"]
+EXPOSE 10000
+CMD ["python3", "-u", "/app/bot.py"]
