@@ -79,7 +79,7 @@ main{width:min(900px,100%);margin:0 auto;padding:40px 18px 64px}.top{display:fle
 
   <section class="card">
     <div class="cardhead"><strong>Source file</strong><span class="tag">AUTO DETECT</span></div>
-    <label class="drop" id="drop"><div class="uploadicon">↑</div><b>Drop your script here</b><span>or tap to browse · .lua, .luau, .txt · up to 10 MB</span><input id="file" type="file" accept=".lua,.luau,.txt,text/plain"></label>
+    <label class="drop" id="drop"><div class="uploadicon">↑</div><b>Drop your script here</b><span>or tap to browse · .lua, .luau, .txt · up to __MAX_UPLOAD_MB__ MB</span><input id="file" type="file" accept=".lua,.luau,.txt,text/plain"></label>
     <div id="filebar" class="filebar hidden"><div class="fileicon">LUA</div><div class="fileinfo"><div id="filename" class="filename"></div><div id="filesize" class="filesize"></div></div><button class="remove" id="remove" aria-label="Remove file">×</button></div>
     <div class="actions"><span class="hint">Use scripts you own or are authorized to analyze.</span><button id="go" class="primary" disabled>Deobfuscate <span aria-hidden="true">↗</span></button></div>
   </section>
@@ -99,11 +99,19 @@ main{width:min(900px,100%);margin:0 auto;padding:40px 18px 64px}.top{display:fle
   <div class="footer"><span>Sttar Deobfuscator · Render</span><span>Results are temporary and expire automatically.</span></div>
 </main>
 <script>
-const $=id=>document.getElementById(id);let selected=null,busy=false,start=0,clock=null;
+const $=id=>document.getElementById(id);const MAX_UPLOAD_MB=__MAX_UPLOAD_MB__;let selected=null,busy=false,start=0,clock=null;
 const stageIds=['s0','s1','s2'];
 function fmt(n){return n<1024?`${n} B`:n<1048576?`${(n/1024).toFixed(1)} KB`:`${(n/1048576).toFixed(2)} MB`}
 function updateButton(){$('go').disabled=busy||!selected}
-function choose(f){if(!f)return;const ext=(f.name.split('.').pop()||'').toLowerCase();if(!['lua','luau','txt'].includes(ext)){$('status').textContent='Unsupported file type';$('live').classList.remove('hidden');return}if(f.size>10*1024*1024){$('status').textContent='File is larger than 10 MB';$('live').classList.remove('hidden');return}selected=f;$('filename').textContent=f.name;$('filesize').textContent=fmt(f.size);$('filebar').classList.remove('hidden');$('drop').classList.add('hidden');$('live').classList.add('hidden');$('result').classList.add('hidden');updateButton()}
+function choose(f){
+  if(!f)return;
+  const ext=(f.name.split('.').pop()||'').toLowerCase();
+  if(!['lua','luau','txt'].includes(ext)){$('status').textContent='Unsupported file type';$('live').classList.remove('hidden');return}
+  if(f.size>MAX_UPLOAD_MB*1024*1024){$('status').textContent='File is larger than '+MAX_UPLOAD_MB+' MB';$('live').classList.remove('hidden');return}
+  selected=f;$('filename').textContent=f.name;$('filesize').textContent=fmt(f.size);
+  $('filebar').classList.remove('hidden');$('drop').classList.add('hidden');
+  $('live').classList.add('hidden');$('result').classList.add('hidden');updateButton();
+}
 function resetFile(){selected=null;$('file').value='';$('filebar').classList.add('hidden');$('drop').classList.remove('hidden');updateButton()}
 $('file').addEventListener('change',e=>choose(e.target.files[0]));$('remove').onclick=resetFile;
 for(const name of ['dragover','dragleave','drop'])$('drop').addEventListener(name,e=>{e.preventDefault();if(name==='dragover')$('drop').classList.add('over');if(name==='dragleave')$('drop').classList.remove('over');if(name==='drop'){$('drop').classList.remove('over');choose(e.dataTransfer.files[0])}});
@@ -113,37 +121,38 @@ function finishTimer(){busy=false;clearInterval(clock);updateButton()}
 function event(e){if(e.type==='queued')$('status').textContent='Waiting for an available worker…';if(e.type==='detect'){ $('version').textContent=e.version||'Luraph format detected'; appendLog('Version detection: '+(e.version||'automatic signature detection'));}if(e.type==='stage'){const p=Number(e.phase)||0;step(Math.max(0,Math.min(2,p)));$('status').textContent=(e.label||['Capturing protected program','Lifting virtual machine','Writing recovered source'][p]||'Working…')+(e.round!=null?' · round '+e.round:'')}if(e.type==='log')appendLog(e.line||'');if(e.type==='beat'){$('elapsed').textContent=Math.floor((Date.now()-start)/1000)+'s'}if(e.type==='error'){$('status').textContent='Deobfuscation stopped';appendLog('ERROR: '+(e.message||'Unknown error'));finishTimer()}if(e.type==='done'){step(3);finishTimer();$('status').textContent='Finished';$('resulttitle').textContent=e.partial?'Partial recovery':'Deobfuscation complete';$('resultmeta').textContent=`${fmt(e.bytes||0)} output · ${Number(e.seconds||0).toFixed(1)}s`+(e.functions!=null?` · ${e.functions} functions`:'');$('notice').textContent=e.message||'Output is ready.';$('notice').className='notice '+(e.partial?'':'good');$('preview').textContent=e.preview||'No text preview available.';$('download').href='/download/'+encodeURIComponent(e.job_id);$('result').classList.remove('hidden');$('result').scrollIntoView({behavior:'smooth',block:'start'})}}
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 $('go').onclick=async()=>{
-  if(!source||running)return;
-  running=true;ready();result=null;
-  $('live').hidden=false;$('result').hidden=true;$('log').textContent='';
-  setStep(-1);status('Uploading file to temporary storage…');
-  const start=Date.now();clearInterval(timer);$('time').textContent='0s';
-  timer=setInterval(()=>$('time').textContent=Math.round((Date.now()-start)/1000)+'s',500);
+  if(!selected||busy)return;
+  busy=true;updateButton();
+  $('live').classList.remove('hidden');$('result').classList.add('hidden');
+  $('console').textContent='';$('version').textContent='Detecting version…';
+  $('status').textContent='Uploading file to temporary storage…';step(0);
+  start=Date.now();clearInterval(clock);$('elapsed').textContent='0s';
+  clock=setInterval(()=>$('elapsed').textContent=Math.floor((Date.now()-start)/1000)+'s',500);
   try{
     const r=await fetch('/api/deobfuscate',{
       method:'POST',
-      headers:{'X-Filename':encodeURIComponent(selectedFileName())},
-      body:source
+      headers:{'X-Filename':encodeURIComponent(selected.name)},
+      body:selected
     });
-    if(!r.ok){handle({type:'error',message:await r.text()||'Upload failed.'});return}
+    if(!r.ok){event({type:'error',message:await r.text()||'Upload failed.'});return}
     const accepted=await r.json(), id=accepted.job_id;
-    if(!id){handle({type:'error',message:'The server did not return a job ID.'});return}
+    if(!id){event({type:'error',message:'The server did not return a job ID.'});return}
     let cursor=0;
-    while(running){
-      await sleep(850);
+    while(busy){
+      await new Promise(resolve=>setTimeout(resolve,850));
       const p=await fetch('/api/jobs/'+encodeURIComponent(id)+'?after='+cursor,{cache:'no-store'});
       if(!p.ok){
-        handle({type:'error',message:p.status===404?'The job was cleared because the service restarted. Please upload the file again.':'Could not check the job status ('+p.status+').'});
+        event({type:'error',message:p.status===404?'The job was cleared because the service restarted. Please upload the file again.':'Could not check the job status ('+p.status+').'});
         return;
       }
       const state=await p.json();
-      for(const ev of state.events||[]){cursor=Math.max(cursor,ev.seq||cursor);handle(ev)}
-      if(state.status==='done'&&!(state.events||[]).some(e=>e.type==='done')&&state.result)handle({type:'done',...state.result});
-      if(state.status==='error'&&!(state.events||[]).some(e=>e.type==='error'))handle({type:'error',message:state.error||'The engine stopped unexpectedly.'});
+      for(const item of state.events||[]){cursor=Math.max(cursor,item.seq||cursor);event(item)}
+      if(state.status==='done'&&!(state.events||[]).some(item=>item.type==='done')&&state.result)event({type:'done',...state.result});
+      if(state.status==='error'&&!(state.events||[]).some(item=>item.type==='error'))event({type:'error',message:state.error||'The engine stopped unexpectedly.'});
       if(state.status==='done'||state.status==='error')break;
     }
   }catch(err){
-    handle({type:'error',message:'Could not reach the server. The job may have been interrupted; submit the file again.'});
+    event({type:'error',message:'Could not reach the server. The job may have been interrupted; submit the file again.'});
   }
 };
 </script>
@@ -320,7 +329,7 @@ async def run_job(job: Job) -> None:
                 preview = result_file.read(12000).decode("utf-8", errors="replace")
             marker_count = 0
             tail = b""
-            marker_pattern = re.compile(rb"error\s*\(\s*['""]devirt:", flags=re.IGNORECASE)
+            marker_pattern = re.compile(rb"""error\s*\(\s*['"]devirt:""", flags=re.IGNORECASE)
             with job.output_path.open("rb") as result_file:
                 while True:
                     chunk = result_file.read(1024 * 1024)
