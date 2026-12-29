@@ -418,6 +418,17 @@ async def create_job(request: web.Request) -> web.Response:
         shutil.rmtree(folder, ignore_errors=True)
         raise
 
+    detected_version = detect_version(bytes(head))
+    if detected_version == "Luraph v15.2":
+        shutil.rmtree(folder, ignore_errors=True)
+        raise web.HTTPUnprocessableEntity(
+            text=(
+                "Luraph v15.2 was detected, but this Render Linux service currently supports "
+                "Luraph v14, v15, and v15.1 only. The supplied v15.2 package contains "
+                "Windows-only binaries, so it cannot run on this host yet."
+            )
+        )
+
     active = sum(job.status in {"queued", "running"} for job in JOBS.values())
     if active >= MAX_ACTIVE_JOBS:
         shutil.rmtree(folder, ignore_errors=True)
@@ -426,7 +437,7 @@ async def create_job(request: web.Request) -> web.Response:
     job = Job(job_id, filename, folder, input_path, output_path)
     JOBS[job_id] = job
     add_event(job, "queued", filename=filename, size=total, message="Upload complete. Waiting for the engine worker…")
-    add_event(job, "detect", version=detect_version(bytes(head)))
+    add_event(job, "detect", version=detected_version)
     task = asyncio.create_task(run_job(job), name=f"deobfuscate-{job_id}")
     TASKS.add(task)
     task.add_done_callback(TASKS.discard)
