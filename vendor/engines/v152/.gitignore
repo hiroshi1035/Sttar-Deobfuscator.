@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+output/
+out/
+target/
+bin/luau-portable
+*.chunk_*.luau
+*.protos.json
+cfg.json
+pypy/
